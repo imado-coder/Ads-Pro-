@@ -40,8 +40,17 @@ input int             InpLookback      = 800;         // Bars scanned for struct
 input ENUM_TRADE_DIR  InpDirection     = DIR_BOTH;    // Allowed directions
 input ENUM_TIMEFRAMES InpTrendTF       = PERIOD_CURRENT; // Higher-TF trend filter (CURRENT = off)
 
+input group "=== Confidence score (0-100) ==="
+input int             InpMinScore      = 45;          // Skip setups below this score
+input int             InpHighScore     = 75;          // Score treated as high confidence
+input int             InpPrimeStartHour = 9;          // Prime session start (server time, London open)
+input int             InpPrimeEndHour  = 20;          // Prime session end (server time, NY afternoon)
+
 input group "=== Risk ==="
-input double          InpRiskPercent   = 1.0;         // Risk per trade (% of equity)
+input double          InpRiskLowTF     = 0.5;         // Risk % on timeframes below M15
+input double          InpRiskHighTF    = 1.0;         // Risk % on M15 and above
+input double          InpHighScoreMult = 1.5;         // Risk multiplier for high-confidence setups
+input double          InpMaxRiskPct    = 2.0;         // Hard cap risk % per trade
 input double          InpFixedLot      = 0.0;         // Fixed lot (>0 overrides risk %)
 input bool            InpAllowMinLot   = false;       // Use min lot if risk % gives less
 input double          InpMaxDailyLossPct = 3.0;       // Stop new trades after daily loss % (0 = off)
@@ -78,6 +87,7 @@ struct FibSetup
    bool     touched;      // entry level reached on an earlier bar after the extreme
    bool     lastBarTouch; // last closed bar reached the entry/zone
    bool     invalid;      // price went beyond fib level 1
+   int      bosCount;     // consecutive breaks of structure in the same direction
    double   lastOpen;
    double   lastClose;
   };
@@ -91,7 +101,7 @@ string   objPrefix;
 //+------------------------------------------------------------------+
 int OnInit()
   {
-   if(InpPivotLen < 1 || InpLookback < 50 || InpRiskPercent < 0)
+   if(InpPivotLen < 1 || InpLookback < 50 || InpRiskLowTF < 0 || InpRiskHighTF < 0 || InpMaxRiskPct <= 0)
      {
       Print("SMF: invalid inputs");
       return INIT_PARAMETERS_INCORRECT;
@@ -228,6 +238,7 @@ bool BuildSetup(ENUM_TIMEFRAMES tf, FibSetup &s, int &trend)
    int    lastPHi = -1, lastPLi = -1;
    bool   phBroken = true, plBroken = true;
    int    anchorI = -1;
+   int    bosCount = 0;
 
    for(int j = 0; j < n; j++)
      {
@@ -256,12 +267,14 @@ bool BuildSetup(ENUM_TIMEFRAMES tf, FibSetup &s, int &trend)
       if(!phBroken && c[j] > lastPH)
         {
          phBroken = true;
+         bosCount = (trend == 1) ? bosCount + 1 : 1;
          trend    = 1;
          anchorI  = LowestIdx(l, lastPHi, j);
         }
       if(!plBroken && c[j] < lastPL)
         {
          plBroken = true;
+         bosCount = (trend == -1) ? bosCount + 1 : 1;
          trend    = -1;
          anchorI  = HighestIdx(h, lastPLi, j);
         }
@@ -271,6 +284,7 @@ bool BuildSetup(ENUM_TIMEFRAMES tf, FibSetup &s, int &trend)
       return false;
 
    s.dir = trend;
+   s.bosCount = bosCount;
    int ei;
    if(trend > 0)
      {
@@ -328,6 +342,72 @@ bool HigherTFAgrees(int dir)
    int ht = 0;
    BuildSetup(InpTrendTF, hs, ht);
    return ht == dir;
+  }
+
+// next higher timeframe used for trend confirmation
+ENUM_TIMEFRAMES NextTF(ENUM_TIMEFRAMES tf)
+  {
+   int sec = PeriodSeconds(tf);
+   if(sec < 1800)   return PERIOD_H1;  // M1..M20 -> H1
+   if(sec < 3600)   return PERIOD_H4;  // M30     -> H4
+   if(sec < 14400)  return PERIOD_H4;  // H1..H3  -> H4
+   if(sec < 86400)  return PERIOD_D1;  // H4..H12 -> D1
+   if(sec < 604800) return PERIOD_W1;  // D1      -> W1
+   return PERIOD_MN1;
+  }
+
+bool InPrimeSession()
+  {
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   if(InpPrimeStartHour <= InpPrimeEndHour)
+      return dt.hour >= InpPrimeStartHour && dt.hour < InpPrimeEndHour;
+   return dt.hour >= InpPrimeStartHour || dt.hour < InpPrimeEndHour;
+  }
+
+// planned reward:risk using the fib entry level
+double PlannedRR(const FibSetup &s, double atr)
+  {
+   double entry = FibPrice(s, InpEntryLevel);
+   double sl    = FibPrice(s, 1.0) - s.dir * atr * InpSLAtrBuffer;
+   double tp    = FibPrice(s, InpTPLevel);
+   double risk  = (entry - sl) * s.dir;
+   if(risk <= 0) return 0;
+   return (tp - entry) * s.dir / risk;
+  }
+
+// confluence score 0-100
+//  higher TF #1 agrees 30 | higher TF #2 agrees 15 | strong leg (>=3 ATR) 15
+//  RR >= 2 : 15 (>=1.5 : 10) | 2+ BOS same direction 15 | prime session 10
+int ConfidenceScore(const FibSetup &s, double atr, string &detail)
+  {
+   int sc = 0;
+   detail = "";
+   ENUM_TIMEFRAMES tf1 = (InpTrendTF != PERIOD_CURRENT && InpTrendTF != _Period) ? InpTrendTF : NextTF(_Period);
+   ENUM_TIMEFRAMES tf2 = NextTF(tf1);
+   FibSetup hs;
+   int ht = 0;
+   BuildSetup(tf1, hs, ht);
+   if(ht == s.dir) { sc += 30; detail += "HTF1 "; }
+   ht = 0;
+   BuildSetup(tf2, hs, ht);
+   if(ht == s.dir) { sc += 15; detail += "HTF2 "; }
+   if(atr > 0 && MathAbs(s.extreme - s.anchor) >= 3.0 * atr) { sc += 15; detail += "Leg "; }
+   double rr = PlannedRR(s, atr);
+   if(rr >= 2.0)      { sc += 15; detail += "RR2 "; }
+   else if(rr >= 1.5) { sc += 10; detail += "RR1.5 "; }
+   if(s.bosCount >= 2) { sc += 15; detail += "BOSx" + IntegerToString(s.bosCount) + " "; }
+   if(InPrimeSession()) { sc += 10; detail += "Session "; }
+   return sc;
+  }
+
+// risk % from timeframe + confidence, never above the hard cap
+double RiskForScore(int score)
+  {
+   double base = (PeriodSeconds(_Period) >= 900) ? InpRiskHighTF : InpRiskLowTF;
+   if(score >= InpHighScore)
+      base *= InpHighScoreMult;
+   return MathMin(base, InpMaxRiskPct);
   }
 
 bool SessionOK()
@@ -413,7 +493,7 @@ void DeletePending(ulong tk)
       PrintFormat("SMF: delete order %I64u failed: %s", tk, trade.ResultRetcodeDescription());
   }
 
-double CalcLots(int dir, double entry, double sl)
+double CalcLots(int dir, double entry, double sl, double riskPct)
   {
    double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
    double vmax = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
@@ -422,7 +502,7 @@ double CalcLots(int dir, double entry, double sl)
       lots = InpFixedLot;
    else
      {
-      double risk = AccountInfoDouble(ACCOUNT_EQUITY) * InpRiskPercent / 100.0;
+      double risk = AccountInfoDouble(ACCOUNT_EQUITY) * riskPct / 100.0;
       double pl   = 0;
       ENUM_ORDER_TYPE ot = (dir > 0) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
       if(!OrderCalcProfit(ot, _Symbol, 1.0, entry, sl, pl) || pl >= 0)
@@ -434,7 +514,7 @@ double CalcLots(int dir, double entry, double sl)
      {
       if(!InpAllowMinLot)
         {
-         PrintFormat("SMF: lot %.4f below minimum %.2f for %.2f%% risk - trade skipped", lots, vmin, InpRiskPercent);
+         PrintFormat("SMF: lot %.4f below minimum %.2f for %.2f%% risk - trade skipped", lots, vmin, riskPct);
          return 0;
         }
       lots = vmin;
@@ -451,6 +531,10 @@ double CalcLots(int dir, double entry, double sl)
    return lots;
   }
 
+int    g_score  = 0;   // score of the setup being traded (set in OnNewBar)
+string g_detail = "";
+double g_risk   = 0;
+
 void LogSetup(const FibSetup &s, string kind, double lots, double entry, double sl, double tp, double rr)
   {
    if(!InpJournal) return;
@@ -458,13 +542,14 @@ void LogSetup(const FibSetup &s, string kind, double lots, double entry, double 
    int fh = FileOpen(file, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON | FILE_SHARE_READ | FILE_SHARE_WRITE);
    if(fh == INVALID_HANDLE) return;
    if(FileSize(fh) == 0)
-      FileWriteString(fh, "time;symbol;tf;kind;dir;lots;entry;sl;tp;rr;fib1;fib0\r\n");
+      FileWriteString(fh, "time;symbol;tf;kind;dir;lots;entry;sl;tp;rr;fib1;fib0;score;risk_pct;confluence\r\n");
    FileSeek(fh, 0, SEEK_END);
-   FileWriteString(fh, StringFormat("%s;%s;%s;%s;%s;%.2f;%s;%s;%s;%.2f;%s;%s\r\n",
+   FileWriteString(fh, StringFormat("%s;%s;%s;%s;%s;%.2f;%s;%s;%s;%.2f;%s;%s;%d;%.2f;%s\r\n",
                    TimeToString(TimeCurrent()), _Symbol, EnumToString(_Period), kind,
                    (s.dir > 0 ? "LONG" : "SHORT"), lots,
                    DoubleToString(entry, _Digits), DoubleToString(sl, _Digits), DoubleToString(tp, _Digits), rr,
-                   DoubleToString(s.anchor, _Digits), DoubleToString(s.extreme, _Digits)));
+                   DoubleToString(s.anchor, _Digits), DoubleToString(s.extreme, _Digits),
+                   g_score, g_risk, g_detail));
    FileClose(fh);
   }
 
@@ -481,7 +566,7 @@ void EnterMarket(const FibSetup &s, double atr)
    if(risk <= StopDistance() || rew <= StopDistance()) return;
    double rr = rew / risk;
    if(rr < InpMinRR) return;
-   double lots = CalcLots(s.dir, price, sl);
+   double lots = CalcLots(s.dir, price, sl, g_risk);
    if(lots <= 0) return;
    bool ok = (s.dir > 0) ? trade.Buy(lots, _Symbol, 0, sl, tp, "SMF")
                          : trade.Sell(lots, _Symbol, 0, sl, tp, "SMF");
@@ -530,7 +615,7 @@ void PlaceLimit(const FibSetup &s, double atr, ulong pend)
    if(dist < StopDistance())
       return; // too close for a pending order, retry next bar
 
-   double lots = CalcLots(s.dir, entry, sl);
+   double lots = CalcLots(s.dir, entry, sl, g_risk);
    if(lots <= 0) return;
    bool ok = (s.dir > 0) ? trade.BuyLimit(lots, entry, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "SMF")
                          : trade.SellLimit(lots, entry, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "SMF");
@@ -562,6 +647,14 @@ void OnNewBar()
    if(canTrade && !SpreadOK())                                     { canTrade = false; why = "spread too high"; }
    if(canTrade && DailyLimitHit())                                 { canTrade = false; why = "daily loss limit"; }
    if(canTrade && InpMaxTradesPerDay > 0 && TradesToday() >= InpMaxTradesPerDay) { canTrade = false; why = "max trades today"; }
+
+   g_score = 0; g_detail = ""; g_risk = 0;
+   if(ok && atr > 0)
+     {
+      g_score = ConfidenceScore(s, atr, g_detail);
+      g_risk  = RiskForScore(g_score);
+     }
+   if(canTrade && g_score < InpMinScore) { canTrade = false; why = "score too low"; }
 
    ShowStatus(s, ok, trend, hasPos, canTrade, why);
 
@@ -764,6 +857,8 @@ void ShowStatus(const FibSetup &s, bool ok, int trend, bool hasPos, bool canTrad
                           DoubleToString(s.anchor, _Digits), DoubleToString(s.extreme, _Digits));
    else
       txt += "No valid zone\n";
+   if(ok)
+      txt += StringFormat("Score: %d/100 (%s)  ->  risk %.2f%%\n", g_score, g_detail, g_risk);
    txt += "Position: " + (hasPos ? "open" : "none");
    if(!canTrade && why != "")
       txt += "  |  paused: " + why;
