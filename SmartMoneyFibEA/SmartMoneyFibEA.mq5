@@ -6,7 +6,7 @@
 //|   or scale its risk inside hard limits.                           |
 //+------------------------------------------------------------------+
 #property copyright "Ads-Pro"
-#property version   "2.00"
+#property version   "2.10"
 #property description "Smart Money Fibonacci OTE EA: BOS -> 0.618-0.786 retracement -> trade with the trend."
 #property description "Confidence score, news filter, portfolio risk cap, push notifications, optional Claude AI review."
 
@@ -96,6 +96,20 @@ input double          InpAIMaxMult     = 1.5;         // Highest risk multiplier
 input int             InpAITimeoutSec  = 180;         // Request timeout (seconds)
 input int             InpAIMaxCallsDay = 30;          // Max AI requests per day on this chart
 input ENUM_AI_FAIL    InpAIOnFailure   = AI_FAIL_RULES; // If the AI request fails
+input bool            InpAIUseImages   = true;        // Send chart screenshots to Claude
+input bool            InpAIOpenHTFChart = true;       // Open a higher-TF chart for screenshots
+input int             InpShotWidth     = 1280;        // Screenshot width (px)
+input int             InpShotHeight    = 720;         // Screenshot height (px)
+
+input group "=== Shadow trader: Claude decides alone (paper only) ==="
+input bool            InpShadowEnable  = false;       // Let Claude analyse and paper-trade on its own
+input string          InpShadowModel   = "claude-fable-5-2"; // Model for the shadow trader
+input int             InpShadowHours   = 1;           // Analyse every N hours
+input bool            InpShadowPrimeOnly = true;      // Only during the prime session
+input int             InpShadowExpiryBars = 24;       // Paper limit orders expire after N bars
+input int             InpShadowMaxOpen = 2;           // Max open paper trades on this chart
+input int             InpShadowMaxCallsDay = 16;      // Max shadow requests per day on this chart
+input bool            InpShadowNotify  = false;       // Push notifications for paper trades
 
 input group "=== Sessions (server time) ==="
 input int             InpStartHour     = 0;           // Start hour
@@ -148,6 +162,7 @@ string   g_aiStatus = "off";
 
 double   g_swingLow  = 0;  // latest confirmed swing low / high (structure trailing)
 double   g_swingHigh = 0;
+long     g_htfChart  = 0;  // higher-TF chart opened for screenshots
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -168,6 +183,9 @@ int OnInit()
    trade.SetDeviationInPoints(50);
    objPrefix   = "SMF_" + _Symbol + "_" + IntegerToString(InpMagic) + "_";
    lastBarTime = 0;
+   g_htfChart  = 0;
+   if((InpAIEnable || InpShadowEnable) && InpAIUseImages && InpAIOpenHTFChart && !IsTester())
+      g_htfChart = ChartOpen(_Symbol, HTF1());
    if(InpAIEnable)
      {
       if(IsTester())
@@ -186,6 +204,9 @@ void OnDeinit(const int reason)
    ObjectsDeleteAll(0, objPrefix);
    if(atrHandle != INVALID_HANDLE)
       IndicatorRelease(atrHandle);
+   if(g_htfChart > 0)
+      ChartClose(g_htfChart);
+   g_htfChart = 0;
    Comment("");
   }
 
@@ -1125,6 +1146,328 @@ string RecentResults()
    return (found == 0) ? "none" : out;
   }
 
+//+------------------------------------------------------------------+
+//| Claude request (shared by the review and the shadow trader)      |
+//+------------------------------------------------------------------+
+// screenshot of a chart as base64 PNG
+bool ShotBase64(long chartId, string file, string &b64)
+  {
+   b64 = "";
+   if(chartId != 0)
+      ChartRedraw(chartId);
+   else
+      ChartRedraw();
+   if(!ChartScreenShot(chartId, file, InpShotWidth, InpShotHeight, ALIGN_RIGHT))
+      return false;
+   int fh = FileOpen(file, FILE_READ | FILE_BIN);
+   if(fh == INVALID_HANDLE)
+      return false;
+   uchar data[];
+   int sz = (int)FileSize(fh);
+   FileReadArray(fh, data, 0, sz);
+   FileClose(fh);
+   uchar key[], res[];
+   if(sz <= 0 || CryptEncode(CRYPT_BASE64, data, key, res) <= 0)
+      return false;
+   b64 = CharArrayToString(res, 0, WHOLE_ARRAY, CP_ACP);
+   StringReplace(b64, "\r", "");
+   StringReplace(b64, "\n", "");
+   return StringLen(b64) > 0;
+  }
+
+string ImageBlock(const string &b64)
+  {
+   return "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" + b64 + "\"}}";
+  }
+
+// one Messages API request with a JSON-schema answer; inner = the JSON text of the answer
+bool CallClaude(string model, string system, string userText, string schema, bool withImages,
+                string &inner, string &served, string &err)
+  {
+   inner = ""; served = ""; err = "";
+   string content = "[";
+   if(withImages && InpAIUseImages)
+     {
+      string b64;
+      string base = "smf_" + _Symbol + "_" + IntegerToString(InpMagic);
+      if(ShotBase64(0, base + "_main.png", b64))
+         content += ImageBlock(b64) + ",";
+      if(g_htfChart > 0 && ShotBase64(g_htfChart, base + "_htf.png", b64))
+         content += ImageBlock(b64) + ",";
+     }
+   content += "{\"type\":\"text\",\"text\":\"" + JsonEscape(userText) + "\"}]";
+   string body = "{\"model\":\"" + JsonEscape(model) + "\"," +
+                 "\"max_tokens\":16000," +
+                 "\"fallbacks\":\"default\"," +
+                 "\"output_config\":{\"effort\":\"" + JsonEscape(InpAIEffort) + "\",\"format\":{\"type\":\"json_schema\",\"schema\":" + schema + "}}," +
+                 "\"system\":\"" + JsonEscape(system) + "\"," +
+                 "\"messages\":[{\"role\":\"user\",\"content\":" + content + "}]}";
+
+   char post[], result[];
+   int len = StringToCharArray(body, post, 0, WHOLE_ARRAY, CP_UTF8);
+   if(len > 0) ArrayResize(post, len - 1); // drop the terminating zero
+   string headers = "Content-Type: application/json\r\n" +
+                    "x-api-key: " + InpAIKey + "\r\n" +
+                    "anthropic-version: 2026-10-21\r\n" +
+                    "anthropic-beta: server-side-fallback-2026-07-01\r\n";
+   string resHeaders;
+   ResetLastError();
+   int code = WebRequest("POST", "https://api.anthropic.com/v1/messages", headers, InpAITimeoutSec * 1000, post, result, resHeaders);
+   string resp = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
+   if(code != 200)
+     {
+      int le = GetLastError();
+      if(code == -1 && le == 4014)
+         Print("SMF: add https://api.anthropic.com to Tools > Options > Expert Advisors > Allow WebRequest");
+      PrintFormat("SMF: AI request failed (HTTP %d, error %d): %s", code, le, StringSubstr(resp, 0, 300));
+      err = StringFormat("error %d", code);
+      return false;
+     }
+   string stop = JsonGetString(resp, "stop_reason");
+   served = JsonGetString(resp, "model");
+   inner  = ExtractTextBlock(resp);
+   if(stop == "refusal" || stop == "max_tokens" || inner == "")
+     {
+      PrintFormat("SMF: AI gave no usable answer (stop_reason %s)", stop);
+      err = "no answer (" + stop + ")";
+      return false;
+     }
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| Shadow trader: Claude decides alone, paper-traded only           |
+//+------------------------------------------------------------------+
+struct ShadowTrade
+  {
+   int      dir;
+   bool     filled;
+   double   entry;
+   double   sl;
+   double   tp;
+   datetime created;
+   int      waited;
+   int      conf;
+   string   model;
+   string   reason;
+  };
+
+ShadowTrade g_sh[];
+datetime    g_lastShadow = 0;
+string      g_shStatus   = "off";
+
+string ShadowKey(string what)
+  {
+   return "SMF_SH" + what + "_" + _Symbol + "_" + IntegerToString(InpMagic);
+  }
+
+double ShadowStat(string what)
+  {
+   string k = ShadowKey(what);
+   return GlobalVariableCheck(k) ? GlobalVariableGet(k) : 0;
+  }
+
+void ShadowLog(string ev, const ShadowTrade &t, string result, double r)
+  {
+   if(!InpJournal) return;
+   int fh = FileOpen("SMF_shadow.csv", FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(fh == INVALID_HANDLE) return;
+   if(FileSize(fh) == 0)
+      FileWriteString(fh, "time;symbol;tf;event;dir;entry;sl;tp;rr;confidence;model;result;r;reason\r\n");
+   FileSeek(fh, 0, SEEK_END);
+   double rr = MathAbs(t.tp - t.entry) / MathMax(_Point, MathAbs(t.entry - t.sl));
+   FileWriteString(fh, StringFormat("%s;%s;%s;%s;%s;%s;%s;%s;%.2f;%d;%s;%s;%.2f;%s\r\n",
+                   TimeToString(TimeCurrent()), _Symbol, EnumToString(_Period), ev,
+                   (t.dir > 0 ? "LONG" : (t.dir < 0 ? "SHORT" : "NONE")),
+                   DoubleToString(t.entry, _Digits), DoubleToString(t.sl, _Digits), DoubleToString(t.tp, _Digits),
+                   rr, t.conf, t.model, result, r, CsvSafe(t.reason)));
+   FileClose(fh);
+  }
+
+void ShadowRemove(int i)
+  {
+   int n = ArraySize(g_sh);
+   for(int k = i; k < n - 1; k++)
+      g_sh[k] = g_sh[k + 1];
+   ArrayResize(g_sh, n - 1);
+  }
+
+// follow paper trades with the last closed bar (a bar touching both SL and TP counts as a loss)
+void ShadowUpdate()
+  {
+   if(ArraySize(g_sh) == 0) return;
+   double h = iHigh(_Symbol, _Period, 1), l = iLow(_Symbol, _Period, 1);
+   for(int i = ArraySize(g_sh) - 1; i >= 0; i--)
+     {
+      bool done = false;
+      string res = "";
+      double r = 0;
+      if(!g_sh[i].filled)
+        {
+         bool hit = (g_sh[i].dir > 0) ? (l <= g_sh[i].entry) : (h >= g_sh[i].entry);
+         if(hit)
+            g_sh[i].filled = true;
+         else if(++g_sh[i].waited >= InpShadowExpiryBars)
+           {
+            done = true;
+            res = "EXPIRED";
+           }
+        }
+      if(g_sh[i].filled && !done)
+        {
+         bool slHit = (g_sh[i].dir > 0) ? (l <= g_sh[i].sl) : (h >= g_sh[i].sl);
+         bool tpHit = (g_sh[i].dir > 0) ? (h >= g_sh[i].tp) : (l <= g_sh[i].tp);
+         if(slHit)      { done = true; res = "LOSS"; r = -1.0; }
+         else if(tpHit) { done = true; res = "WIN";  r = MathAbs(g_sh[i].tp - g_sh[i].entry) / MathMax(_Point, MathAbs(g_sh[i].entry - g_sh[i].sl)); }
+        }
+      if(done)
+        {
+         ShadowLog("CLOSE", g_sh[i], res, r);
+         if(res == "WIN")  GlobalVariableSet(ShadowKey("W"), ShadowStat("W") + 1);
+         if(res == "LOSS") GlobalVariableSet(ShadowKey("L"), ShadowStat("L") + 1);
+         if(res == "EXPIRED") GlobalVariableSet(ShadowKey("X"), ShadowStat("X") + 1);
+         GlobalVariableSet(ShadowKey("R"), ShadowStat("R") + r);
+         if(InpShadowNotify && res != "EXPIRED")
+            Notify(StringFormat("SHADOW %s %s %s %.2fR", res, (g_sh[i].dir > 0 ? "LONG" : "SHORT"), _Symbol, r));
+         ShadowRemove(i);
+        }
+     }
+  }
+
+string ShadowSystemPrompt()
+  {
+   return
+      "You are an elite discretionary trader with full freedom of analysis. You receive screenshots of the chart " +
+      "(the trading timeframe with the bot's fib zone drawn, and a higher timeframe) plus price data. " +
+      "Decide on your own whether to open a trade now. Your decisions are paper-traded and compared, over at least a month, " +
+      "with a rule-based bot, to find out whether you trade this market better than the rules.\n\n" +
+      "The trader's own strategy, for reference: swing pivots of length 10; a close beyond the last swing is a break of structure (BOS); " +
+      "fib on the BOS leg (1 = origin, 0 = extreme); short from the red 0.618-0.786 zone in a downtrend, long from the green zone in an uptrend, " +
+      "stop beyond 1, target at 0. You may use it, combine it with any price-action or smart-money reasoning, or ignore it.\n\n" +
+      "Rules for your answer:\n" +
+      "- action NONE when there is no high-quality trade. Quality over quantity: only trades you would put real money on.\n" +
+      "- LONG: stop < entry < target. SHORT: target < entry < stop. Use exact prices consistent with the current bid/ask.\n" +
+      "- LIMIT orders wait for the entry price and expire if not filled; MARKET enters at the current price.\n" +
+      "- The stop must sit at a real invalidation level; aim for reward:risk of at least 1.5.\n" +
+      "- confidence 0-100; reason: one or two short sentences in Algerian Arabic (Darija).\n" +
+      "Judge only from what you are given; do not invent prices or events.";
+  }
+
+string ShadowUserPrompt(const FibSetup &s, bool ok, double atr)
+  {
+   ENUM_TIMEFRAMES tf1 = HTF1();
+   ENUM_TIMEFRAMES tf2 = NextTF(tf1);
+   MqlTick tk;
+   SymbolInfoTick(_Symbol, tk);
+   string p = "";
+   p += StringFormat("Symbol: %s | Timeframe: %s | Server time: %s | Bid %s Ask %s | ATR %s\n",
+                     _Symbol, EnumToString(_Period), TimeToString(TimeCurrent()),
+                     DoubleToString(tk.bid, _Digits), DoubleToString(tk.ask, _Digits), DoubleToString(atr, _Digits));
+   p += StringFormat("Image 1: %s chart with the bot's zone. Image 2: %s chart.\n", EnumToString(_Period), EnumToString(tf1));
+   if(ok)
+      p += StringFormat("Rule bot view: %s trend, fib 1 %s, fib 0 %s, OTE %s-%s, rule score %d (%s)\n",
+                        (s.dir > 0 ? "UP" : "DOWN"), DoubleToString(s.anchor, _Digits), DoubleToString(s.extreme, _Digits),
+                        DoubleToString(FibPrice(s, InpZoneLow), _Digits), DoubleToString(FibPrice(s, InpZoneHigh), _Digits),
+                        g_score, g_detail);
+   else
+      p += "Rule bot view: no valid zone right now\n";
+   p += StringFormat("Trend %s: %d | Trend %s: %d (1 up, -1 down, 0 none)\n", EnumToString(tf1), TrendOn(tf1), EnumToString(tf2), TrendOn(tf2));
+   p += StringFormat("LIMIT orders expire after %d bars of %s. Spread %d points. High-impact news next 4h: %s\n",
+                     InpShadowExpiryBars, EnumToString(_Period), (int)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD), UpcomingNews(4));
+   p += StringFormat("Your paper record so far: %d wins, %d losses, %d expired, total %.2fR. Open paper trades: %d\n\n",
+                     (int)ShadowStat("W"), (int)ShadowStat("L"), (int)ShadowStat("X"), ShadowStat("R"), ArraySize(g_sh));
+   p += "Last 80 candles " + EnumToString(_Period) + ":\n" + RatesCsv(_Period, 80) + "\n";
+   p += "Last 40 candles " + EnumToString(tf1) + ":\n" + RatesCsv(tf1, 40) + "\n";
+   p += "Last 30 candles " + EnumToString(tf2) + ":\n" + RatesCsv(tf2, 30);
+   return p;
+  }
+
+void ShadowRun(const FibSetup &s, bool ok, double atr)
+  {
+   if(!InpShadowEnable)
+      return;
+   if(IsTester() || StringLen(InpAIKey) < 20)
+     {
+      g_shStatus = "unavailable";
+      return;
+     }
+   if(TimeCurrent() - g_lastShadow < InpShadowHours * 3600) return;
+   if(InpShadowPrimeOnly && !InPrimeSession()) return;
+   if(ArraySize(g_sh) >= InpShadowMaxOpen) return;
+   string ck = DayKey("SMF_SHC_" + _Symbol + "_");
+   double calls = GlobalVariableCheck(ck) ? GlobalVariableGet(ck) : 0;
+   if(calls >= InpShadowMaxCallsDay)
+     {
+      g_shStatus = "daily limit";
+      return;
+     }
+   GlobalVariableSet(ck, calls + 1);
+   g_lastShadow = TimeCurrent();
+
+   string schema = "{\"type\":\"object\",\"properties\":{" +
+                   "\"action\":{\"type\":\"string\",\"enum\":[\"NONE\",\"LONG\",\"SHORT\"]}," +
+                   "\"order_type\":{\"type\":\"string\",\"enum\":[\"LIMIT\",\"MARKET\"]}," +
+                   "\"entry\":{\"type\":\"number\"}," +
+                   "\"stop\":{\"type\":\"number\"}," +
+                   "\"target\":{\"type\":\"number\"}," +
+                   "\"confidence\":{\"type\":\"integer\"}," +
+                   "\"reason\":{\"type\":\"string\"}}," +
+                   "\"required\":[\"action\",\"order_type\",\"entry\",\"stop\",\"target\",\"confidence\",\"reason\"]," +
+                   "\"additionalProperties\":false}";
+   string inner, served, err;
+   if(!CallClaude(InpShadowModel, ShadowSystemPrompt(), ShadowUserPrompt(s, ok, atr), schema, true, inner, served, err))
+     {
+      g_shStatus = err;
+      return;
+     }
+
+   ShadowTrade t;
+   string action = JsonGetString(inner, "action");
+   string otype  = JsonGetString(inner, "order_type");
+   t.dir     = (action == "LONG") ? 1 : (action == "SHORT" ? -1 : 0);
+   t.entry   = JsonReadNumber(inner, JsonValuePos(inner, "entry", 0));
+   t.sl      = JsonReadNumber(inner, JsonValuePos(inner, "stop", 0));
+   t.tp      = JsonReadNumber(inner, JsonValuePos(inner, "target", 0));
+   t.conf    = (int)JsonReadNumber(inner, JsonValuePos(inner, "confidence", 0));
+   t.reason  = JsonGetString(inner, "reason");
+   t.model   = (served != "") ? served : InpShadowModel;
+   t.created = TimeCurrent();
+   t.waited  = 0;
+   t.filled  = false;
+
+   if(t.dir == 0)
+     {
+      g_shStatus = "NONE: " + t.reason;
+      ShadowLog("NONE", t, "", 0);
+      return;
+     }
+   MqlTick tk;
+   SymbolInfoTick(_Symbol, tk);
+   double cur = (t.dir > 0) ? tk.ask : tk.bid;
+   // a limit already at/through the current price, or a market order, fills now at the current price
+   if(otype == "MARKET" || (t.entry - cur) * t.dir >= 0)
+     {
+      t.entry  = cur;
+      t.filled = true;
+     }
+   bool valid = (t.dir > 0) ? (t.sl < t.entry && t.entry < t.tp) : (t.tp < t.entry && t.entry < t.sl);
+   if(!valid)
+     {
+      g_shStatus = "invalid prices from AI";
+      ShadowLog("INVALID", t, "", 0);
+      return;
+     }
+   int n = ArraySize(g_sh);
+   ArrayResize(g_sh, n + 1);
+   g_sh[n] = t;
+   g_shStatus = StringFormat("%s %s %d%%", (t.dir > 0 ? "LONG" : "SHORT"), (t.filled ? "filled" : "limit"), t.conf);
+   ShadowLog("OPEN", t, "", 0);
+   if(InpShadowNotify)
+      Notify(StringFormat("SHADOW %s %s @ %s SL %s TP %s (%d%%): %s", (t.dir > 0 ? "LONG" : "SHORT"), _Symbol,
+                          DoubleToString(t.entry, _Digits), DoubleToString(t.sl, _Digits), DoubleToString(t.tp, _Digits),
+                          t.conf, t.reason));
+  }
+
 string AISystemPrompt()
   {
    return
@@ -1154,6 +1497,8 @@ string AIUserPrompt(const FibSetup &s, double atr, double entry, double sl, doub
    double rr = ((tp - entry) * s.dir) / MathMax(_Point, (entry - sl) * s.dir);
    string p = "";
    p += StringFormat("Symbol: %s | Timeframe: %s | Server time: %s\n", _Symbol, EnumToString(_Period), TimeToString(TimeCurrent()));
+   if(InpAIUseImages)
+      p += StringFormat("Images (when attached): 1 = %s chart with the zone drawn, 2 = %s chart.\n", EnumToString(_Period), EnumToString(tf1));
    p += StringFormat("Setup: %s (%s box)\n", (s.dir > 0 ? "LONG" : "SHORT"), (s.dir > 0 ? "green" : "red"));
    p += StringFormat("Fib 1 (origin): %s at %s | Fib 0 (extreme): %s at %s\n",
                      DoubleToString(s.anchor, _Digits), TimeToString(s.anchorTime),
@@ -1206,46 +1551,14 @@ bool AIReview(const FibSetup &s, double atr, double entry, double sl, double tp)
                    "\"reason\":{\"type\":\"string\"}}," +
                    "\"required\":[\"decision\",\"confidence\",\"risk_multiplier\",\"reason\"]," +
                    "\"additionalProperties\":false}";
-   string body = "{\"model\":\"" + JsonEscape(model) + "\"," +
-                 "\"max_tokens\":16000," +
-                 "\"fallbacks\":\"default\"," +
-                 "\"output_config\":{\"effort\":\"" + JsonEscape(InpAIEffort) + "\",\"format\":{\"type\":\"json_schema\",\"schema\":" + schema + "}}," +
-                 "\"system\":\"" + JsonEscape(AISystemPrompt()) + "\"," +
-                 "\"messages\":[{\"role\":\"user\",\"content\":\"" + JsonEscape(AIUserPrompt(s, atr, entry, sl, tp)) + "\"}]}";
-
-   char post[], result[];
-   int len = StringToCharArray(body, post, 0, WHOLE_ARRAY, CP_UTF8);
-   if(len > 0) ArrayResize(post, len - 1); // drop the terminating zero
-   string headers = "Content-Type: application/json\r\n" +
-                    "x-api-key: " + InpAIKey + "\r\n" +
-                    "anthropic-version: 2026-10-21\r\n" +
-                    "anthropic-beta: server-side-fallback-2026-07-01\r\n";
-   string resHeaders;
-   ResetLastError();
-   int code = WebRequest("POST", "https://api.anthropic.com/v1/messages", headers, InpAITimeoutSec * 1000, post, result, resHeaders);
-   string resp = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
-
+   string inner = "", servedBy = "", err = "";
+   bool okCall = CallClaude(model, AISystemPrompt(), AIUserPrompt(s, atr, entry, sl, tp), schema, true, inner, servedBy, err);
    g_aiKey   = key;
    g_aiModel = model;
-   if(code != 200)
+   if(!okCall)
      {
-      int err = GetLastError();
-      if(code == -1 && err == 4014)
-         Print("SMF: add https://api.anthropic.com to Tools > Options > Expert Advisors > Allow WebRequest");
-      PrintFormat("SMF: AI request failed (HTTP %d, error %d): %s", code, err, StringSubstr(resp, 0, 300));
-      g_aiStatus = StringFormat("error %d", code);
-      g_aiTake = failTake; g_aiMult = 1.0; g_aiConf = 0; g_aiReason = "AI error";
-      return g_aiTake;
-     }
-
-   string stop = JsonGetString(resp, "stop_reason");
-   string servedBy = JsonGetString(resp, "model");
-   string inner = ExtractTextBlock(resp);
-   if(stop == "refusal" || stop == "max_tokens" || inner == "")
-     {
-      PrintFormat("SMF: AI gave no usable answer (stop_reason %s)", stop);
-      g_aiStatus = "no answer (" + stop + ")";
-      g_aiTake = failTake; g_aiMult = 1.0; g_aiConf = 0; g_aiReason = "AI no answer";
+      g_aiStatus = err;
+      g_aiTake = failTake; g_aiMult = 1.0; g_aiConf = 0; g_aiReason = "AI " + err;
       return g_aiTake;
      }
    if(servedBy != "") g_aiModel = servedBy;
@@ -1292,6 +1605,8 @@ void OnNewBar()
    if(InpDrawZones)
       DrawSetup(s, ok);
 
+   ShadowUpdate();
+
    ulong pend   = FindPending();
    bool  hasPos = HasPosition();
 
@@ -1314,6 +1629,8 @@ void OnNewBar()
       g_risk  = RiskForScore(g_score);
      }
    if(canTrade && g_score < InpMinScore) { canTrade = false; why = "score too low"; }
+
+   ShadowRun(s, ok, atr);
 
    ShowStatus(s, ok, trend, hasPos, canTrade, why);
 
@@ -1593,6 +1910,9 @@ void ShowStatus(const FibSetup &s, bool ok, int trend, bool hasPos, bool canTrad
    txt += "AI: " + g_aiStatus;
    if(g_aiReason != "")
       txt += "  -  " + g_aiReason;
+   if(InpShadowEnable)
+      txt += StringFormat("\nShadow AI: %s | W %d L %d X %d | %.2fR | open %d", g_shStatus,
+                          (int)ShadowStat("W"), (int)ShadowStat("L"), (int)ShadowStat("X"), ShadowStat("R"), ArraySize(g_sh));
    txt += "\nPosition: " + (hasPos ? "open" : "none");
    if(!canTrade && why != "")
       txt += "  |  paused: " + why;
