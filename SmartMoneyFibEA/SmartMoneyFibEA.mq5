@@ -26,6 +26,12 @@ enum ENUM_TRADE_DIR
    DIR_SHORT = 2  // Short only
   };
 
+enum ENUM_STRUCT_MODE
+  {
+   STRUCT_INDICATOR = 0, // Same as the TradingView indicator (pivot HH / LL shift)
+   STRUCT_CLOSE_BOS = 1  // Close beyond the last swing (v2 logic)
+  };
+
 enum ENUM_AI_FAIL
   {
    AI_FAIL_RULES = 0, // Trade by the rules
@@ -34,6 +40,7 @@ enum ENUM_AI_FAIL
 
 //--- inputs
 input group "=== Strategy (match your indicator) ==="
+input ENUM_STRUCT_MODE InpStructMode   = STRUCT_INDICATOR; // Structure logic
 input int             InpPivotLen      = 10;          // Swing pivot length (indicator: 10)
 input double          InpZoneLow       = 0.618;       // OTE lower level
 input double          InpZoneHigh      = 0.786;       // OTE upper level
@@ -353,12 +360,19 @@ bool BuildSetup(ENUM_TIMEFRAMES tf, FibSetup &s, int &trend)
    int    nPL = 0;
    ArrayResize(plIdx, 0, 64);
 
+   int ei = -1;
+   // indicator-mode state (mirrors the TradingView script)
+   double prevSH = 0, prevSL = 0, aHigh = 0, aLow = 0;
+   int    aHighI = -1, aLowI = -1;
+   bool   hasSH = false, hasSL = false, hasPrevSH = false, hasPrevSL = false;
+
    for(int j = 0; j < n; j++)
      {
       int i = j - L; // candidate pivot confirmed at bar j
+      bool isH = false, isL = false;
       if(i >= L)
         {
-         bool isH = true, isL = true;
+         isH = true; isL = true;
          for(int k = i - L; k <= i + L && (isH || isL); k++)
            {
             if(k == i)
@@ -376,15 +390,42 @@ bool BuildSetup(ENUM_TIMEFRAMES tf, FibSetup &s, int &trend)
            }
          if(isH)
            {
-            lastPH = h[i]; lastPHi = i; phBroken = false;
             ArrayResize(phIdx, nPH + 1, 64); phIdx[nPH++] = i;
            }
          if(isL)
            {
-            lastPL = l[i]; lastPLi = i; plBroken = false;
             ArrayResize(plIdx, nPL + 1, 64); plIdx[nPL++] = i;
            }
         }
+
+      if(InpStructMode == STRUCT_INDICATOR)
+        {
+         //--- swing bookkeeping: prev <- last <- new pivot
+         if(isH) { prevSH = lastPH; hasPrevSH = hasSH; lastPH = h[i]; lastPHi = i; hasSH = true; }
+         if(isL) { prevSL = lastPL; hasPrevSL = hasSL; lastPL = l[i]; lastPLi = i; hasSL = true; }
+         bool bull = false, bear = false;
+         //--- trend shift: higher pivot high / lower pivot low
+         if(isH && hasPrevSH && h[i] > prevSH && trend <= 0 && hasSL)
+           {
+            bull = true; trend = 1; bosCount = 1; bosBar = j;
+            aLow = lastPL; aLowI = lastPLi; aHigh = h[i]; aHighI = i;
+           }
+         if(isL && hasPrevSL && l[i] < prevSL && trend >= 0 && hasSH)
+           {
+            bear = true; trend = -1; bosCount = 1; bosBar = j;
+            aHigh = lastPH; aHighI = lastPHi; aLow = l[i]; aLowI = i;
+           }
+         //--- extend the leg on new pivot extremes within the trend
+         if(trend == 1 && !bull && isH && aHighI >= 0 && h[i] > aHigh)
+           { aHigh = h[i]; aHighI = i; bosCount++; }
+         if(trend == -1 && !bear && isL && aLowI >= 0 && l[i] < aLow)
+           { aLow = l[i]; aLowI = i; bosCount++; }
+         continue;
+        }
+
+      //--- v2 logic: close beyond the last swing
+      if(isH) { lastPH = h[i]; lastPHi = i; phBroken = false; }
+      if(isL) { lastPL = l[i]; lastPLi = i; plBroken = false; }
       if(!phBroken && c[j] > lastPH)
         {
          phBroken = true;
@@ -403,22 +444,32 @@ bool BuildSetup(ENUM_TIMEFRAMES tf, FibSetup &s, int &trend)
         }
      }
 
-   if(trend == 0 || anchorI < 0)
-      return false;
+   if(InpStructMode == STRUCT_INDICATOR)
+     {
+      if(trend == 0 || aHighI < 0 || aLowI < 0)
+         return false;
+      anchorI = (trend > 0) ? aLowI : aHighI;
+      ei      = (trend > 0) ? aHighI : aLowI;
+      if((trend > 0 && ei <= anchorI) || (trend < 0 && ei <= anchorI))
+         return false;
+     }
+   else
+     {
+      if(trend == 0 || anchorI < 0)
+         return false;
+      ei = (trend > 0) ? HighestIdx(h, anchorI, n - 1) : LowestIdx(l, anchorI, n - 1);
+     }
 
    s.dir      = trend;
    s.bosCount = bosCount;
-   int ei;
    if(trend > 0)
      {
       s.anchor  = l[anchorI];
-      ei        = HighestIdx(h, anchorI, n - 1);
       s.extreme = h[ei];
      }
    else
      {
       s.anchor  = h[anchorI];
-      ei        = LowestIdx(l, anchorI, n - 1);
       s.extreme = l[ei];
      }
    s.anchorTime  = t[anchorI];
@@ -630,6 +681,29 @@ bool SessionOK()
    if(InpStartHour <= InpEndHour)
       return dt.hour >= InpStartHour && dt.hour < InpEndHour;
    return dt.hour >= InpStartHour || dt.hour < InpEndHour; // overnight session
+  }
+
+// true when the symbol's trading session is open right now
+bool MarketOpenNow()
+  {
+   datetime now = TimeTradeServer();
+   if(now == 0) now = TimeCurrent();
+   MqlDateTime dt;
+   TimeToStruct(now, dt);
+   int secs = dt.hour * 3600 + dt.min * 60 + dt.sec;
+   datetime from, to;
+   bool any = false;
+   for(uint k = 0; k < 10; k++)
+     {
+      if(!SymbolInfoSessionTrade(_Symbol, (ENUM_DAY_OF_WEEK)dt.day_of_week, k, from, to))
+         break;
+      any = true;
+      int f = (int)(from % 86400), t = (int)(to % 86400);
+      if(to - from >= 86400) return true;
+      if(f <= t ? (secs >= f && secs < t) : (secs >= f || secs < t))
+         return true;
+     }
+   return !any && dt.day_of_week != 0 && dt.day_of_week != 6;
   }
 
 bool SpreadOK()
@@ -1633,6 +1707,9 @@ void OnNewBar()
    ShadowRun(s, ok, atr);
 
    ShowStatus(s, ok, trend, hasPos, canTrade, why);
+
+   if(!MarketOpenNow())
+      return; // orders cannot be placed or removed while the market is closed
 
    if(hasPos || !canTrade)
      {
